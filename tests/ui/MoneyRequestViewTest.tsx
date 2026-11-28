@@ -153,7 +153,7 @@ function ThemeStylesObserver() {
     return null;
 }
 
-const renderMoneyRequestView = (threadReport: ReturnType<typeof LHNTestUtils.getFakeReport>, policy?: PartialDeep<Policy>, readonly = false) =>
+const renderMoneyRequestView = (threadReport: ReturnType<typeof LHNTestUtils.getFakeReport>, policy?: PartialDeep<Policy> | null, readonly = false) =>
     render(
         <ComposeProviders components={[OnyxListItemProvider]}>
             <ScreenWrapperStatusContext.Provider value={SCREEN_WRAPPER_STATUS}>
@@ -161,15 +161,19 @@ const renderMoneyRequestView = (threadReport: ReturnType<typeof LHNTestUtils.get
                 <MoneyRequestView
                     transactionThreadReport={threadReport}
                     parentReportID={expenseReportID}
-                    expensePolicy={createMock<Policy>({
-                        id: policyID,
-                        type: CONST.POLICY.TYPE.TEAM,
-                        role: CONST.POLICY.ROLE.ADMIN,
-                        name: 'Test Policy',
-                        owner: currentUserEmail,
-                        outputCurrency: CONST.CURRENCY.USD,
-                        ...policy,
-                    })}
+                    expensePolicy={
+                        policy === null
+                            ? undefined
+                            : createMock<Policy>({
+                                  id: policyID,
+                                  type: CONST.POLICY.TYPE.TEAM,
+                                  role: CONST.POLICY.ROLE.ADMIN,
+                                  name: 'Test Policy',
+                                  owner: currentUserEmail,
+                                  outputCurrency: CONST.CURRENCY.USD,
+                                  ...policy,
+                              })
+                    }
                     shouldShowAnimatedBackground={false}
                     readonly={readonly}
                 />
@@ -386,6 +390,27 @@ describe('MoneyRequestView edit fields', () => {
             expect(screen.getByLabelText(fieldLabel('common.category'))).toBeOnTheScreen();
             expect(screen.getByTestId('menu-item-Location')).toBeOnTheScreen();
         });
+    });
+
+    it('keeps the stored category visible and read-only after the workspace is deleted', async () => {
+        // Given a categorized expense whose workspace was deleted, so its policy is gone from Onyx but the expense report remains
+        const threadReport = {...LHNTestUtils.getFakeReport(), parentReportID: expenseReportID, parentReportActionID};
+        await setupTestData();
+        await act(async () => {
+            await Onyx.merge(`${ONYXKEYS.COLLECTION.TRANSACTION}${transactionID}`, {category: 'Advertising'});
+            await Onyx.set(`${ONYXKEYS.COLLECTION.POLICY}${policyID}`, null);
+        });
+
+        // When the expense thread is opened without its policy
+        renderMoneyRequestView(threadReport, null);
+        await waitForBatchedUpdatesWithAct();
+
+        // Then the Category row still shows the stored value, and it can't be edited
+        await waitFor(() => {
+            expect(screen.getByLabelText(fieldLabel('common.category'))).toBeOnTheScreen();
+        });
+        expect(screen.getByText('Advertising')).toBeOnTheScreen();
+        expect(screen.queryByRole('button', {name: fieldLabel('common.category')})).toBeNull();
     });
 
     it.each([false, true])('omits a tag list without tags while preserving an enabled sibling: %p', async (hasEnabledSibling) => {

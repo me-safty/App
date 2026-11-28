@@ -550,8 +550,11 @@ function MoneyRequestView({
     // Flags for showing categories and tags
     // transactionCategory can be an empty string
 
+    const isExpenseReportWithoutPolicy = !reportPolicyType && isExpenseReport(moneyRequestReport);
+    const canEditCategory = canEdit && !isExpenseReportWithoutPolicy;
     const shouldShowCategory =
         (isPolicyExpenseChat && (categoryForDisplay || hasEnabledOptions(policyCategories ?? {}))) ||
+        (isExpenseReportWithoutPolicy && !!categoryForDisplay) ||
         (isExpenseUnreported && (!policyForMovingExpenses || hasEnabledOptions(policyCategories ?? {})));
     // transactionTag can be an empty string
     const shouldShowTag = (isPolicyExpenseChat || isExpenseUnreported) && (transactionTag || (canEdit && policyHasEnabledTags));
@@ -1512,7 +1515,7 @@ function MoneyRequestView({
                             sentryLabel={CONST.SENTRY_LABEL.MONEY_REQUEST_VIEW.CATEGORY_FIELD}
                             shouldAllowTextSelection={!!categoryCopyValue}
                             onPress={
-                                canEdit
+                                canEditCategory
                                     ? callIfAuthenticated(() => {
                                           if (shouldShowCategoryDisabledAlert) {
                                               showCategoryDisabledAlert();
@@ -1576,8 +1579,8 @@ function MoneyRequestView({
                                 isValueSelectable={!!categoryCopyValue}
                             >
                                 {!!getErrorForField('category') && <MenuItem.BrickRoadIndicator status={CONST.BRICK_ROAD_INDICATOR_STATUS.ERROR} />}
-                                {canEdit && <MenuItem.Chevron />}
-                                {!canEdit && !!categoryCopyValue && <MenuItem.Copy value={categoryCopyValue} />}
+                                {canEditCategory && <MenuItem.Chevron />}
+                                {!canEditCategory && !!categoryCopyValue && <MenuItem.Copy value={categoryCopyValue} />}
                             </MenuItemField.Row>
                             {!!getErrorForField('category') && (
                                 <MenuItem.HelpText
