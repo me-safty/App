@@ -1,7 +1,7 @@
 import {write} from '@libs/API';
 import type {CreateWorkspaceApprovalParams, RemoveWorkspaceApprovalParams, SetApprovalWorkflowParams, UpdateWorkspaceApprovalParams} from '@libs/API/parameters';
 import {WRITE_COMMANDS} from '@libs/API/types';
-import {getDefaultApprover, hasDynamicExternalWorkflow, shouldFilterExpensifyTeam} from '@libs/PolicyUtils';
+import {getDefaultApprover, hasDynamicExternalWorkflow, isPolicyApprover, shouldFilterExpensifyTeam} from '@libs/PolicyUtils';
 import type {ApprovalWorkflowRulesDiff} from '@libs/RuleUtils';
 import {getApprovalWorkflowRulesForPolicy} from '@libs/RuleUtils';
 import {
@@ -27,12 +27,13 @@ import {
     reconcileApprovalWorkflowRulesForEdit,
     reconcileApprovalWorkflowRulesForMembersChange,
     reconcileApprovalWorkflowRulesForRemove,
+    updateWorkflowDataOnApproverRemoval,
 } from '@libs/WorkflowUtils';
 
 import CONST from '@src/CONST';
 import type {TranslationPaths} from '@src/languages/types';
 import ONYXKEYS from '@src/ONYXKEYS';
-import type {ApprovalWorkflowOnyx, PersonalDetailsList, Policy, Report} from '@src/types/onyx';
+import type {ApprovalWorkflowOnyx, PersonalDetails, PersonalDetailsList, Policy, Report} from '@src/types/onyx';
 import type {Approver, Member} from '@src/types/onyx/ApprovalWorkflow';
 import type ApprovalWorkflow from '@src/types/onyx/ApprovalWorkflow';
 import type {ApprovalWorkflowRule} from '@src/types/onyx/ApprovalWorkflowRules';
@@ -842,6 +843,89 @@ function saveFastEditApprovalWorkflow({approvalWorkflow, policy, rules, shouldUs
     clearApprovalWorkflow();
 }
 
+type RemoveApproversFromApprovalWorkflowsParams = {
+    policy: OnyxEntry<Policy>;
+    approvalWorkflows: ApprovalWorkflow[];
+
+    /** The members being removed from the policy. Those who approve no workflow are skipped. */
+    removedMemberEmails: string[];
+    ownerDetails: PersonalDetails | null | undefined;
+    rules: OnyxCollection<Rule>;
+    shouldUseApprovalWorkflowRules: boolean;
+    currentUserLogin?: string;
+};
+
+/** Hand the approvals of the members being removed from the policy to the owner. Call it before removing them. */
+function removeApproversFromApprovalWorkflows({
+    policy,
+    approvalWorkflows,
+    removedMemberEmails,
+    ownerDetails,
+    rules,
+    shouldUseApprovalWorkflowRules,
+    currentUserLogin,
+}: RemoveApproversFromApprovalWorkflowsParams) {
+    // Fall back to the policy owner, so submitters are still reassigned when personal details aren't loaded
+    const ownerEmail = ownerDetails?.login ?? policy?.owner;
+    if (!policy || !ownerEmail) {
+        return;
+    }
+
+    const isApprover = (email: string) =>
+        shouldUseApprovalWorkflowRules ? approvalWorkflows.some((workflow) => workflow.approvers.some((approver) => approver.email === email)) : isPolicyApprover(policy, email);
+    const finalWorkflows = new Map<ApprovalWorkflow, ApprovalWorkflow & {removeApprovalWorkflow?: boolean}>();
+    let currentWorkflows = approvalWorkflows;
+    for (const email of removedMemberEmails.filter(isApprover)) {
+        const updatedWorkflows = updateWorkflowDataOnApproverRemoval({approvalWorkflows: currentWorkflows, removedApproverEmail: email, ownerEmail, ownerDetails});
+        for (const workflow of updatedWorkflows) {
+            if (shouldUseApprovalWorkflowRules) {
+                const initialWorkflow = approvalWorkflows.find((approvalWorkflow) => approvalWorkflow.isDefault === workflow.isDefault && approvalWorkflow.members === workflow.members);
+                if (initialWorkflow) {
+                    finalWorkflows.set(initialWorkflow, workflow);
+                }
+            } else if (workflow.removeApprovalWorkflow) {
+                const {removeApprovalWorkflow: isRemoved, ...workflowToRemove} = workflow;
+                removeApprovalWorkflow(workflowToRemove, policy);
+            } else {
+                updateApprovalWorkflow(workflow, [], [], policy);
+            }
+        }
+        currentWorkflows = updatedWorkflows.filter((workflow) => !workflow.removeApprovalWorkflow);
+    }
+
+    if (!shouldUseApprovalWorkflowRules) {
+        return;
+    }
+
+    // Each save diffs against the same rules, so the members of a deleted workflow move to the default workflow in its
+    // own save. Saving them apart would write the default workflow's old rules back.
+    const initialDefaultWorkflow = approvalWorkflows.find((workflow) => workflow.isDefault);
+    const finalDefaultWorkflow = initialDefaultWorkflow ? finalWorkflows.get(initialDefaultWorkflow) : undefined;
+    const membersOfDeletedWorkflows: Member[] = [];
+    for (const [initialWorkflow, workflow] of finalWorkflows) {
+        if (workflow === initialWorkflow || workflow.isDefault) {
+            continue;
+        }
+        if (!workflow.removeApprovalWorkflow) {
+            updateApprovalWorkflowRules({approvalWorkflow: workflow, initialApprovalWorkflow: initialWorkflow, policy, rules, currentUserLogin});
+        } else if (initialDefaultWorkflow) {
+            membersOfDeletedWorkflows.push(...workflow.members);
+        } else {
+            removeApprovalWorkflowRules(initialWorkflow, policy, rules);
+        }
+    }
+
+    if (initialDefaultWorkflow && finalDefaultWorkflow && (finalDefaultWorkflow !== initialDefaultWorkflow || membersOfDeletedWorkflows.length > 0)) {
+        updateApprovalWorkflowRules({
+            approvalWorkflow: {...finalDefaultWorkflow, members: [...finalDefaultWorkflow.members, ...membersOfDeletedWorkflows]},
+            initialApprovalWorkflow: initialDefaultWorkflow,
+            policy,
+            rules,
+            currentUserLogin,
+        });
+    }
+}
+
 type ApprovalWorkflowOnyxValidated = Omit<ApprovalWorkflowOnyx, 'approvers'> & {approvers: Approver[]};
 
 /**
@@ -893,6 +977,7 @@ export {
     createApprovalWorkflowRules,
     importApprovalWorkflowRules,
     removeApprovalWorkflowRules,
+    removeApproversFromApprovalWorkflows,
     updateApprovalWorkflow,
     updateApprovalWorkflowRules,
     removeApprovalWorkflow,

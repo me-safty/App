@@ -15,6 +15,7 @@ import {
     removeApprovalWorkflow,
     removeApprovalWorkflowApprover,
     removeApprovalWorkflowRules,
+    removeApproversFromApprovalWorkflows,
     saveFastEditApprovalWorkflow,
     selectApprovalWorkflowForEdit,
     setApprovalWorkflow,
@@ -2768,6 +2769,68 @@ describe('actions/Workflow', () => {
             await waitForBatchedUpdates();
             const settledPolicy = await getOnyxValue(policyKey);
             expect(settledPolicy?.employeeList?.[employee2Email]?.pendingFields?.submitsTo).toBeFalsy();
+        });
+    });
+
+    describe('removeApproversFromApprovalWorkflows', () => {
+        it('leaves the owner as the only approver when the first approver of a rule-based default workflow is removed', async () => {
+            // Given a rule-based default workflow where employee2 approves first and the owner approves last
+            mockFetch.pause();
+            const policyID = '123456789';
+            const policy: Policy = {
+                ...createRandomPolicy(1),
+                id: policyID,
+                owner: ownerEmail,
+                approver: employee2Email,
+                approvalMode: CONST.POLICY.APPROVAL_MODE.ADVANCED,
+                rules: {},
+                employeeList: {
+                    [ownerEmail]: {email: ownerEmail, role: CONST.POLICY.ROLE.ADMIN},
+                    [employee1Email]: {email: employee1Email, role: CONST.POLICY.ROLE.USER},
+                    [employee2Email]: {email: employee2Email, role: CONST.POLICY.ROLE.USER},
+                },
+            };
+            const memberEmails = [ownerEmail, employee1Email, employee2Email];
+            const defaultRules = buildApprovalWorkflowRules({
+                members: memberEmails.map((email) => ({email, displayName: email})),
+                approvers: [
+                    {email: employee2Email, displayName: employee2Email},
+                    {email: ownerEmail, displayName: ownerEmail},
+                ],
+                isDefault: true,
+            });
+            for (const [index, rule] of defaultRules.entries()) {
+                await Onyx.set(`${ONYXKEYS.COLLECTION.RULE}default${index}`, {...rule, scope: CONST.RULES.SCOPE.POLICY, scopeID: policyID});
+            }
+            await Onyx.set(`${ONYXKEYS.COLLECTION.POLICY}${policyID}`, policy);
+            await Onyx.merge(ONYXKEYS.SESSION, {authToken: '123456789'});
+            await waitForBatchedUpdates();
+            const getWorkflows = async () =>
+                convertApprovalWorkflowRulesToWorkflows({
+                    policy,
+                    personalDetails: {},
+                    localeCompare: (a: string, b: string) => a.localeCompare(b),
+                    rules: getApprovalWorkflowRulesForPolicy(await getRulesCollection(), policyID),
+                }).approvalWorkflows;
+
+            // When employee2 is removed from the workspace
+            removeApproversFromApprovalWorkflows({
+                policy,
+                approvalWorkflows: await getWorkflows(),
+                removedMemberEmails: [employee2Email],
+                ownerDetails: {accountID: 1, login: ownerEmail},
+                rules: await getRulesCollection(),
+                shouldUseApprovalWorkflowRules: true,
+            });
+            await waitForBatchedUpdates();
+
+            // Then the rules route every report to the owner alone, so the default workflow doesn't show the owner twice
+            const defaultWorkflow = (await getWorkflows()).find((workflow) => workflow.isDefault);
+            expect(defaultWorkflow?.approvers.map((approver) => approver.email)).toEqual([ownerEmail]);
+            expect(getFetchMockCalls(WRITE_COMMANDS.SET_APPROVAL_WORKFLOW)).toHaveLength(1);
+
+            await mockFetch.resume();
+            await waitForBatchedUpdates();
         });
     });
 
